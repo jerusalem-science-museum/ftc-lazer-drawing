@@ -10,6 +10,9 @@ from consts import *
 import time
 
 
+MAX_LOGGED_RECONNECT_FAILURES = 3
+
+
 class Laser():
 
     def __init__(self, laser_cutting_pos, laser_cutting_size, logger):
@@ -32,6 +35,7 @@ class Laser():
         self.last_dc_motor_time = time.time()
 
         self.arduino = None
+        self.logged_reconnect_failures = 0
         self.next_connection_attempt = 0
         self.handshake_deadline = None
         self.waiting_for_params_ack = False
@@ -46,9 +50,6 @@ class Laser():
 
         for port in ports:
             if "Arduino" in port.description or "ttyUSB" in port.device or "ttyACM" in port.device:
-                print(f"Found Arduino on port {port.device}")
-                self.logger.info(f"Found Arduino on port: {port.device}")
-
                 return port.device
 
         return None
@@ -59,20 +60,16 @@ class Laser():
         """
         port = self.find_arduino_port()
 
-        if not port:
-            print(f"Error: Arduino not found")
-            self.logger.error(f"Error: Arduino not found")
+        if port is None:
             return None
 
-        connection = serial.Serial(port, BAUDRATE, timeout=0, write_timeout=1)
-        self.logger.info("Opened serial port %s. Waiting for READY.", port)
-        return connection
+        return serial.Serial(port, BAUDRATE, timeout=0, write_timeout=1)
 
     def exist(self):
         return self.arduino is not None and self.sent_init_params
 
     def disconnect(self, reason):
-        self.logger.error("Arduino connection lost: %s", reason)
+        was_connected = self.exist()
         connection = self.arduino
         self.arduino = None
         self.sent_init_params = False
@@ -85,9 +82,23 @@ class Laser():
             try:
                 connection.close()
             except OSError as error:
-                self.logger.warning("Could not close Arduino port: %s", error)
+                reason = f"{reason} (could not close the serial port: {error})"
 
         self.next_connection_attempt = time.monotonic() + ARDUINO_RECONNECT_INTERVAL
+
+        if was_connected:
+            self.logger.error("Arduino connection lost: %s", reason)
+        elif self.logged_reconnect_failures < MAX_LOGGED_RECONNECT_FAILURES:
+            self.logged_reconnect_failures += 1
+            self.logger.warning(
+                "Arduino reconnect attempt %d failed: %s", self.logged_reconnect_failures, reason
+            )
+            if self.logged_reconnect_failures == MAX_LOGGED_RECONNECT_FAILURES:
+                self.logger.info(
+                    "Retrying the Arduino connection in the background with a %s-second delay. "
+                    "Suppressing repeated failures until it reconnects.",
+                    ARDUINO_RECONNECT_INTERVAL,
+                )
 
     def read_response(self):
         if not self.arduino.is_open:
@@ -108,9 +119,9 @@ class Laser():
                 now = time.monotonic()
                 if now < self.next_connection_attempt:
                     return "NO_ARDUINO"
-                self.next_connection_attempt = now + ARDUINO_RECONNECT_INTERVAL
                 self.arduino = self.open_serial_connection()
                 if self.arduino is None:
+                    self.disconnect("Arduino not found")
                     return "NO_ARDUINO"
                 self.handshake_deadline = time.monotonic() + ARDUINO_READY_TIMEOUT
 
@@ -119,7 +130,8 @@ class Laser():
                 if response == b"OK":
                     self.waiting_for_params_ack = False
                     self.sent_init_params = True
-                    self.logger.info("Arduino acknowledged parameters")
+                    self.logged_reconnect_failures = 0
+                    self.logger.info("Arduino connected on %s and acknowledged parameters", self.arduino.port)
                     return "READY"
                 if response is not None:
                     self.disconnect(f"Expected parameter acknowledgement, received {response!r}")
@@ -162,8 +174,6 @@ class Laser():
             time.sleep(delay_time) # small delay
 
     def send_initial_parameters(self):
-        self.logger.info("Sending initial parameters for Arduino")
-
         x, y = self.laser_cutting_pos
         width, height = self.laser_cutting_size
         self.send_values("PARAMS")

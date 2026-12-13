@@ -271,7 +271,6 @@ class Ui:
 
     def send_to_laser(self, save_image=True, alert_empty=True):
         if not self.laser.exist():
-            self.logger.error("Error: No Arduino is connected, skipping")
             return
         
         if self.homming_notification[0]:  # if currently homming, don't allow sending to laser
