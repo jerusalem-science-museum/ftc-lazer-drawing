@@ -305,7 +305,9 @@ class Ui:
         pygame.image.save(sub_surface, filename)    
 
     def show_laser_disconnected(self):
-        self.arduino_error_message = ERROR_LASER_DISCONNECTED
+        self.arduino_error_message = (
+            ERROR_LASER_DISCONNECTED if self.laser.has_connected else LASER_CONNECTING_MESSAGE
+        )
         self.show_estimated_time = False
         self.homming_notification[0] = False
         self.repeat_mode_off()
@@ -318,7 +320,7 @@ class Ui:
                 return
             if status == "ERROR_UNEXPECTED_RESPONSE":
                 self.arduino_error_message = ERROR_UNEXPECTED_ARDUINO_RESPONSE
-            elif self.arduino_error_message == ERROR_LASER_DISCONNECTED:
+            elif self.arduino_error_message in (LASER_CONNECTING_MESSAGE, ERROR_LASER_DISCONNECTED):
                 self.arduino_error_message = None
 
             if self.repeat[0]:
@@ -365,7 +367,7 @@ class Ui:
             return
         
         font = pygame.font.SysFont(None, int(0.025 * self.view_port[0]))
-        text_color = RED
+        text_color = BLACK if self.arduino_error_message == LASER_CONNECTING_MESSAGE else RED
         text = font.render(self.arduino_error_message, True, text_color)
         self.screen.blit(text, (self.border_line_left, self.border_line_top))
 

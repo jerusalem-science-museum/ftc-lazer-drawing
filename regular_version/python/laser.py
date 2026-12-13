@@ -35,6 +35,7 @@ class Laser():
         self.last_dc_motor_time = time.time()
 
         self.arduino = None
+        self.has_connected = False
         self.logged_reconnect_failures = 0
         self.next_connection_attempt = 0
         self.handshake_deadline = None
@@ -130,6 +131,7 @@ class Laser():
                 if response == b"OK":
                     self.waiting_for_params_ack = False
                     self.sent_init_params = True
+                    self.has_connected = True
                     self.logged_reconnect_failures = 0
                     self.logger.info("Arduino connected on %s and acknowledged parameters", self.arduino.port)
                     return "READY"
