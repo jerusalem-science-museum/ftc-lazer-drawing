@@ -31,8 +31,11 @@ class Laser():
         self.dc_motor_on = False
         self.last_dc_motor_time = time.time()
 
-        self.arduino = self.open_serial_connection()
-        self.last_time_tried_to_connect = time.time()
+        self.arduino = None
+        self.next_connection_attempt = 0
+        self.handshake_deadline = None
+        self.waiting_for_params_ack = False
+        self.response_buffer = b""
 
 
     def find_arduino_port(self):
@@ -50,7 +53,7 @@ class Laser():
 
         return None
 
-    def open_serial_connection(self, timeout=1):
+    def open_serial_connection(self):
         """
         Open a serial connection to the specified port.
         """
@@ -61,21 +64,91 @@ class Laser():
             self.logger.error(f"Error: Arduino not found")
             return None
 
-        try:
-            ser = serial.Serial(port, BAUDRATE, timeout=timeout)
-            
-            print(f"Connected to {port}")
-            self.logger.info(f"Connected to {port}")
-            time.sleep(0.01)
-            return ser
-        
-        except serial.SerialException as e:
-            print(f"Error: Could not open serial port {port} - {e}")
-            self.logger.error(f"Error: Could not open serial port {port} - {e}")
-            return None
-        
+        connection = serial.Serial(port, BAUDRATE, timeout=0, write_timeout=1)
+        self.logger.info("Opened serial port %s. Waiting for READY.", port)
+        return connection
+
     def exist(self):
-        return self.arduino != None
+        return self.arduino is not None and self.sent_init_params
+
+    def disconnect(self, reason):
+        self.logger.error("Arduino connection lost: %s", reason)
+        connection = self.arduino
+        self.arduino = None
+        self.sent_init_params = False
+        self.waiting_for_params_ack = False
+        self.response_buffer = b""
+        if self.drawing:
+            self.end_drawing()
+
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError as error:
+                self.logger.warning("Could not close Arduino port: %s", error)
+
+        self.next_connection_attempt = time.monotonic() + ARDUINO_RECONNECT_INTERVAL
+
+    def read_response(self):
+        if not self.arduino.is_open:
+            raise serial.PortNotOpenError()
+        available = self.arduino.in_waiting
+        if available:
+            self.response_buffer += self.arduino.read(available)
+
+        line, newline, remaining = self.response_buffer.partition(b"\n")
+        if newline:
+            self.response_buffer = remaining
+            return line.strip()
+
+    def check_connection(self):
+        """Poll the port and startup handshake from the UI loop."""
+        try:
+            if self.arduino is None:
+                now = time.monotonic()
+                if now < self.next_connection_attempt:
+                    return "NO_ARDUINO"
+                self.next_connection_attempt = now + ARDUINO_RECONNECT_INTERVAL
+                self.arduino = self.open_serial_connection()
+                if self.arduino is None:
+                    return "NO_ARDUINO"
+                self.handshake_deadline = time.monotonic() + ARDUINO_READY_TIMEOUT
+
+            response = self.read_response()
+            if self.waiting_for_params_ack:
+                if response == b"OK":
+                    self.waiting_for_params_ack = False
+                    self.sent_init_params = True
+                    self.logger.info("Arduino acknowledged parameters")
+                    return "READY"
+                if response is not None:
+                    self.disconnect(f"Expected parameter acknowledgement, received {response!r}")
+                    return "NO_ARDUINO"
+                if time.monotonic() >= self.handshake_deadline:
+                    self.disconnect("Timed out waiting for parameter acknowledgement")
+                    return "NO_ARDUINO"
+                return "CONNECTING"
+
+            if response == b"READY":
+                self.sent_init_params = False
+                self.send_initial_parameters()
+                self.waiting_for_params_ack = True
+                self.handshake_deadline = time.monotonic() + INIT_PARAMS_TIMEOUT
+                return "CONNECTING"
+
+            if self.exist():
+                if response is not None:
+                    self.logger.error("Unexpected response from Arduino: %r", response)
+                    return "ERROR_UNEXPECTED_RESPONSE"
+                return "READY"
+
+            if time.monotonic() >= self.handshake_deadline:
+                self.disconnect("Timed out waiting for READY")
+                return "NO_ARDUINO"
+            return "CONNECTING"
+        except OSError as error:
+            self.disconnect(error)
+            return "NO_ARDUINO"
     
     def is_drawing(self):
         return self.drawing
@@ -89,46 +162,33 @@ class Laser():
             time.sleep(delay_time) # small delay
 
     def send_initial_parameters(self):
-        if not self.arduino:
-            return
-        
         self.logger.info("Sending initial parameters for Arduino")
 
-        try:        
-            self.send_values("PARAMS")
-            self.send_values(self.laser_cutting_pos[0],
-                             self.laser_cutting_pos[1],
-                             self.laser_cutting_pos[0] + self.laser_cutting_size[0], 
-                             self.laser_cutting_pos[1] + self.laser_cutting_size[1],
-                             delay=True)
-            self.send_values(LASER_POWER, FRAME_POWER, LASER_OFF_RATE, LASER_ON_RATE, FRAME_RATE, MAX_DC_MOTOR_TIME * 1000, delay=True)
-            self.logger.info("Waiting for 'OK'...")
+        x, y = self.laser_cutting_pos
+        width, height = self.laser_cutting_size
+        self.send_values("PARAMS")
+        self.send_values(x, y, x + width, y + height, delay=True)
+        self.send_values(LASER_POWER, FRAME_POWER, LASER_OFF_RATE, LASER_ON_RATE, FRAME_RATE, MAX_DC_MOTOR_TIME * 1000, delay=True)
 
-            start = time.time()
-            while time.time() - start < INIT_PARAMS_TIMEOUT:
-                if self.arduino.in_waiting:
-                    response = self.arduino.readline().strip()
-
-                    if response == b"OK":
-                        self.logger.info("Got OK - Arduino acknowledged parameters")
-                        self.sent_init_params = True
-                        return True
-                    
-                    else:
-                        self.logger.info(f"Unexpected response: {response}")
-                        self.arduino = None
-                        return False
-                    
-            self.logger.error("Error: No 'OK' from Arduino")
-            self.arduino = None
+    def reset(self):
+        if not self.exist():
             return False
-
-        except serial.SerialException as e:
-            self.logger.error(f"Error: Failed during transmission: {e}")
-            self.arduino = None
+        try:
+            self.send_values("RESET")
+            return True
+        except OSError as error:
+            self.disconnect(error)
             return False
 
     def init_drawing(self, points, frame_points):
+        if not self.exist():
+            return False
+        try:
+            self.send_values("START")
+        except OSError as error:
+            self.disconnect(error)
+            return False
+
         self.points = points
         self.frame_points = frame_points
         self.drawing = True
@@ -137,20 +197,17 @@ class Laser():
         self.dc_motor_on = False
         self.mode = "user_points"
         self.logger.info("Started drawing...")
+        return True
 
-        try:
-            self.send_values("START")
-            return True
-        
-        except:
-            self.logger.error(f"Error: Failed during transmission")
-            return False
+    def get_status(self):
+        line = self.read_response()
+        if line == b"READY":
+            self.disconnect("Arduino restarted during a drawing")
+            return "ERROR_ARDUINO_DISCONNECTED"
 
-    def get_status(self):        
         # Waiting for Arduino ACK (ack of finishing drawing the batch)
         if self.waiting_for_ack:
-            if self.arduino.in_waiting:
-                line = self.arduino.readline().strip()
+            if line is not None:
                 if line == b"OK":
                     self.waiting_for_ack = False
                     self.last_time_sent_data = None
@@ -216,7 +273,7 @@ class Laser():
         self.dc_motor_on = False
 
     def check_on_laser(self):
-        if not self.exist:
+        if not self.exist():
             return "NO_ARDUINO"
         
         if not self.drawing:
@@ -225,12 +282,13 @@ class Laser():
         try:
             status = self.get_status()
 
-            if status in ["ERROR_UNEXPECTED_RESPONSE", "RESET", "SUCCESS"]:
+            if status in ["ERROR_UNEXPECTED_RESPONSE", "ERROR_ARDUINO_DISCONNECTED", "RESET", "SUCCESS"]:
                 return status
             
             return "DRAWING"
         
-        except:
+        except OSError as error:
+            self.disconnect(error)
             return "ERROR_ARDUINO_DISCONNECTED"
         
 

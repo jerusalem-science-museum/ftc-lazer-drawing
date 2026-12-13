@@ -6,6 +6,8 @@ import os
 
 # serial communication values
 BAUDRATE = 115200
+ARDUINO_RECONNECT_INTERVAL = 5  # seconds between reconnect attempts
+ARDUINO_READY_TIMEOUT = 15  # seconds to allow startup and homing before READY
 
 # screen dimensions
 VIEWPORT = (1920 * 0.7, 1080 * 0.7)  # default viewport size
@@ -72,7 +74,7 @@ MM_PER_PULSE = [0.2, 0.2]  # mm per pulse for each motor
 LASER_BOARD_SIZE = [83.0, 83.0]  # size of the board in mm
 
 # on-screen messages
-ERROR_LASER_DISCONNECTED = "Laser disconnected! Reconnect it and restart program"
+ERROR_LASER_DISCONNECTED = "Laser unavailable. Retrying connection..."
 ERROR_UNEXPECTED_ARDUINO_RESPONSE = "Unexpected response from Laser! Consider restarting program"
 REPEAT_MODE_ON_MESSAGE = "Repeat mode ON: The laser will draw the same drawing again, touch screen to stop."
 

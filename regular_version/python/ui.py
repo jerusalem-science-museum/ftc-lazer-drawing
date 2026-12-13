@@ -144,7 +144,7 @@ class Ui:
             self.buttons["drop"].current_image = self.buttons["drop"].image
             self.buttons["square"].current_image = self.buttons["square"].image_clicked
 
-        if self.laser.is_drawing() or self.homming_notification[0]:
+        if not self.laser.exist() or self.laser.is_drawing() or self.homming_notification[0]:
             self.buttons["print"].current_image = self.buttons["print"].another_image
 
         for name, button in self.buttons.items():
@@ -243,16 +243,20 @@ class Ui:
         self.on_screen_message = None
 
     def homming(self, alert=True):
-        if self.laser.exist():
-            self.logger.info("Sent homming command to laser")
+        if not self.laser.exist():
+            return
+        if not self.laser.reset():
+            self.show_laser_disconnected()
+            return
 
-            if alert:
-                self.homming_notification[0] = True
-                self.homming_notification[1] = time.time()
+        self.logger.info("Sent homming command to laser")
 
-            self.laser.send_values("RESET")
-            self.laser.end_drawing()
-            self.show_estimated_time = False
+        if alert:
+            self.homming_notification[0] = True
+            self.homming_notification[1] = time.time()
+
+        self.laser.end_drawing()
+        self.show_estimated_time = False
 
     def detect_hidden_homming_combo(self):
         # if user pressed on combo below in a row, send homming command to laser
@@ -286,8 +290,10 @@ class Ui:
             self.save_drawing_as_image()
         
         self.estimated_time = self.calc_estimated_time()
-        self.show_estimated_time = True
-        self.laser.init_drawing(self.points.copy(), self.frame_points.copy())
+        if self.laser.init_drawing(self.points.copy(), self.frame_points.copy()):
+            self.show_estimated_time = True
+        else:
+            self.show_laser_disconnected()
 
     def save_drawing_as_image(self):
         os.makedirs(DRAWINGS_DIR, exist_ok=True)  # create the drawings folder if it doesn't exist
@@ -299,42 +305,36 @@ class Ui:
         sub_surface = self.screen.subsurface(pygame.Rect(x, y, w, h)).copy()
         pygame.image.save(sub_surface, filename)    
 
+    def show_laser_disconnected(self):
+        self.arduino_error_message = ERROR_LASER_DISCONNECTED
+        self.show_estimated_time = False
+        self.homming_notification[0] = False
+        self.repeat_mode_off()
+
     def handle_laser(self):
         if not self.laser.is_drawing():
-            try:
-                if self.laser.arduino.in_waiting:
-                    response = self.laser.arduino.readline().strip()
-                    self.logger.info(f"Arduino sent: {response}")
+            status = self.laser.check_connection()
+            if status in ("NO_ARDUINO", "CONNECTING"):
+                self.show_laser_disconnected()
+                return
+            if status == "ERROR_UNEXPECTED_RESPONSE":
+                self.arduino_error_message = ERROR_UNEXPECTED_ARDUINO_RESPONSE
+            elif self.arduino_error_message == ERROR_LASER_DISCONNECTED:
+                self.arduino_error_message = None
 
-                    if response == b"READY":
-                        self.arduino_error_message = None
-                        self.laser.send_initial_parameters()  # wait until arduino sends first message
-                    
-                    else:
-                        # this is not expected, show error
-                        self.logger.error(f"Unexpected response from Arduino!!!: {response}")
-                        self.arduino_error_message = ERROR_UNEXPECTED_ARDUINO_RESPONSE
-
-                if self.repeat[0]:
-                    time.sleep(1)  # delay to make sure everything is stable
-                    self.send_to_laser(save_image=False, alert_empty=False)
+            if self.repeat[0]:
+                time.sleep(1)  # delay to make sure everything is stable
+                self.send_to_laser(save_image=False, alert_empty=False)
+                if self.repeat[0]:  # a failed write may have turned repeat mode off
                     self.on_screen_message = REPEAT_MODE_ON_MESSAGE + f" Completed: {self.repeat[1]}"
                     self.repeat[1] += 1
 
-            except:
-                self.arduino_error_message = ERROR_LASER_DISCONNECTED
-                self.laser.arduino = None
-
-            finally:
-                return
+            return
         
         # if got to here - this means laser is currently drawing, check if it finished or if there is an error
         status = self.laser.check_on_laser()
 
-        if status == "NO_ARDUINO":
-            return
-
-        if status != "DRAWING":  # this includes "RESET", "SUCCESS", "ERROR_UNEXPECTED_RESPONSE", "ERROR_ARDUINO_DISCONNECTED"
+        if status != "DRAWING":
             self.laser.end_drawing()
             self.show_estimated_time = False
             self.arduino_error_message = None
@@ -349,9 +349,8 @@ class Ui:
             if status == "RESET":
                 self.logger.error("Timeout waiting for Arduino. Stopping transmission.")
             
-            elif status == "ERROR_ARDUINO_DISCONNECTED":
-                self.logger.error("Arduino disconnected! Reconnect it and restart program")
-                self.arduino_error_message = ERROR_LASER_DISCONNECTED
+            elif status in ("NO_ARDUINO", "ERROR_ARDUINO_DISCONNECTED"):
+                self.show_laser_disconnected()
 
             elif status == "ERROR_UNEXPECTED_RESPONSE":
                 self.logger.error("Unexpected response from Arduino. Stopping transmission.")
